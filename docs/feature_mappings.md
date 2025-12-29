@@ -63,10 +63,26 @@ Each emitted particle carries:
   - low-frequency whale calls create slow, wide “breathing” waves
 
 ## Recommended MVP mapping (offline + Streamlit)
-- Features: `amp`, `pitch`, `mfcc_0`, `onset_strength`
+- Features: `amp`, `pitch`, `onset_strength` + spectral shape metrics
 - Point cloud:
   - `x` = pitch
   - `y` = mfcc_0
   - `z` = onset_strength or time
   - color = chroma centroid or pitch
   - alpha/lifetime = amplitude
+
+## Requested dashboard formats (like the reference screenshot)
+### 1) 3D feature-space scatter views
+Examples:
+- Flatness / frequency / slope space
+- Spread / centroid / entropy space
+
+### 2) “Vocal signature” radar
+Summarize the clip as a polar/radar chart using normalized means of:
+- spectral entropy, skewness, flatness, slope, centroid, spread, crest
+- onset strength and amplitude
+
+### 3) Time-series traces
+Stacked line plots over time for:
+- pitch / amplitude / onset strength
+- spectral entropy / flatness / skewness / slope

@@ -15,6 +15,7 @@ Inspired by Lucio Arese's feature extraction for bioacoustic visualization.
 import numpy as np
 import librosa
 import scipy.signal
+import scipy.stats
 from typing import Dict, Optional, Tuple, List
 import warnings
 warnings.filterwarnings('ignore')
@@ -199,32 +200,84 @@ class AudioFeatureExtractor:
         
         Returns dictionary with centroid, bandwidth, rolloff, contrast.
         """
-        spectral = {}
-        
+        spectral: Dict[str, np.ndarray] = {}
+
+        # STFT magnitude for derived statistics
+        S = np.abs(
+            librosa.stft(y=y, n_fft=self.frame_length, hop_length=self.hop_length)
+        ).astype(np.float32)
+        eps = 1e-10
+
         # Spectral centroid (brightness)
         spectral['spectral_centroid'] = librosa.feature.spectral_centroid(
-            y=y, sr=sr, hop_length=self.hop_length
+            S=S, sr=sr
         )[0]
-        
+
         # Spectral bandwidth
         spectral['spectral_bandwidth'] = librosa.feature.spectral_bandwidth(
-            y=y, sr=sr, hop_length=self.hop_length
+            S=S, sr=sr
         )[0]
-        
+
         # Spectral rolloff
         spectral['spectral_rolloff'] = librosa.feature.spectral_rolloff(
-            y=y, sr=sr, hop_length=self.hop_length, roll_percent=0.85
+            S=S, sr=sr, roll_percent=0.85
         )[0]
-        
+
         # Spectral contrast
         spectral['spectral_contrast'] = librosa.feature.spectral_contrast(
-            y=y, sr=sr, hop_length=self.hop_length
+            S=S, sr=sr
         )
-        
+
+        # Spectral flatness
+        spectral['spectral_flatness'] = librosa.feature.spectral_flatness(S=S)[0]
+
+        # Normalize power spectrum per frame for entropy/skewness/crest
+        P = (S ** 2).astype(np.float32)
+        P_sum = np.sum(P, axis=0, keepdims=True) + eps
+        p = P / P_sum
+
+        # Spectral entropy (normalized to [0,1])
+        ent = -np.sum(p * np.log(p + eps), axis=0)
+        ent /= np.log(p.shape[0])
+        spectral['spectral_entropy'] = ent.astype(np.float32)
+
+        # Spectral crest = max / mean (per frame)
+        crest = (np.max(S, axis=0) + eps) / (np.mean(S, axis=0) + eps)
+        spectral['spectral_crest'] = crest.astype(np.float32)
+
+        # Spectral skewness (shape of distribution across frequency bins)
+        # Use log-power for stability.
+        logP = np.log(P + eps)
+        skew = scipy.stats.skew(logP, axis=0, bias=False, nan_policy='omit')
+        skew = np.nan_to_num(skew, nan=0.0, posinf=0.0, neginf=0.0)
+        spectral['spectral_skewness'] = skew.astype(np.float32)
+
+        # Spectral slope: regression of log magnitude vs frequency (per frame)
+        freqs = librosa.fft_frequencies(sr=sr, n_fft=self.frame_length).astype(np.float32)
+        x = freqs
+        x_mean = float(np.mean(x))
+        x_var = float(np.mean((x - x_mean) ** 2) + eps)
+        logS = np.log(S + eps)
+        y_mean = np.mean(logS, axis=0)
+        cov = np.mean((x[:, None] - x_mean) * (logS - y_mean[None, :]), axis=0)
+        slope = cov / x_var
+        spectral['spectral_slope'] = slope.astype(np.float32)
+
+        # Spectral spread (std dev around centroid)
+        centroid_hz = spectral['spectral_centroid'].astype(np.float32)
+        spread = np.sqrt(
+            np.sum(((freqs[:, None] - centroid_hz[None, :]) ** 2) * p, axis=0)
+        )
+        spectral['spectral_spread'] = spread.astype(np.float32)
+
         # Normalize centroid to [0, 1]
         if spectral['spectral_centroid'].max() > 0:
             spectral['spectral_centroid'] /= sr / 2  # Nyquist normalization
-            
+
+        # Normalize rolloff to [0, 1] (Nyquist)
+        if spectral['spectral_rolloff'].max() > 0:
+            spectral['spectral_rolloff'] /= sr / 2
+
         return spectral
     
     def _extract_rhythm_features(self, y: np.ndarray, sr: int) -> Dict:

@@ -75,3 +75,19 @@ European starling reel (DKfIgFqtQZq):
 ### Constraints encountered
 - `pyaudio` build fails on Windows due to missing PortAudio headers (`portaudio.h`); realtime input uses `sounddevice`.
 - `pyvista` requires `vtk` which may be unavailable for the current Python version; kept as optional.
+
+## 2025-12-29 — Dashboard expansion (multi-graph UI)
+
+### Requested formats implemented
+- Multiple plots per analysis run (in addition to the animated point cloud):
+  - 3D feature-space scatter (customizable X/Y/Z/color)
+  - “Vocal signature” radar chart
+  - Time-series traces for pitch/rhythm/amplitude and spectral shape metrics
+
+### New spectral features added (frame-wise)
+- `spectral_entropy`
+- `spectral_skewness`
+- `spectral_flatness`
+- `spectral_slope`
+- `spectral_crest`
+- `spectral_spread`
