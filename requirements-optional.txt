@@ -1,0 +1,28 @@
+## Optional / platform-specific dependencies
+## Install only if you need these features and your system supports them.
+##
+## Examples:
+##   C:/VocalCymaticsVisualizer/.venv/Scripts/python.exe -m pip install -r requirements-optional.txt
+##
+
+# Realtime input alternative (often requires PortAudio headers on Windows)
+# If you want to try it on Windows, see docs/setup_windows.md.
+PyAudio>=0.2.14
+
+# Desktop 3D rendering (PyVista requires VTK; VTK wheels may not exist for all Python versions)
+vtk>=9.2.0
+pyvista>=0.42.0
+
+# GPU/OpenGL visualization (may require additional system OpenGL drivers)
+vispy>=0.14.0
+
+# Advanced audio feature extraction (often easiest on Linux/conda)
+# Essentia is frequently problematic to install via pip on Windows.
+# Consider Conda/Mamba if you need it.
+essentia>=2.1b6.dev1110
+
+# Pitch/onset detection library (may require native builds depending on platform)
+aubio>=0.4.9
+
+# Alternative dimensionality reduction (can be faster but may require compiled wheels)
+openTSNE>=1.0.0

@@ -1,0 +1,150 @@
+# Vocal Cymatics Visualizer Configuration
+
+# Audio Input Settings
+audio:
+  sample_rate: 22050          # Hz - standard for music analysis
+  hop_length: 512             # samples - frame advance for STFT
+  frame_length: 2048          # samples - FFT window size
+  buffer_size: 2048           # realtime buffer
+  channels: 1                 # mono input
+  
+# Feature Extraction Parameters
+features:
+  # Pitch detection
+  pitch:
+    method: "yin"             # yin, pyin, or crepe
+    fmin: 50                  # Hz - minimum frequency (whale songs)
+    fmax: 8000                # Hz - maximum frequency (bird chirps)
+    
+  # Timbre (MFCC)
+  mfcc:
+    n_mfcc: 13                # number of coefficients
+    n_mels: 128               # mel filterbank bands
+    
+  # Chroma (pitch class)
+  chroma:
+    n_chroma: 12              # 12-tone equal temperament
+    
+  # Spectral features
+  spectral:
+    compute_centroid: true
+    compute_rolloff: true
+    compute_bandwidth: true
+    compute_contrast: true
+    
+  # Rhythm/tempo
+  rhythm:
+    onset_detection: true
+    tempo_estimation: true
+    beat_tracking: true
+
+# Manifold Reduction Settings
+manifold:
+  method: "umap"              # umap, tsne, or pca
+  n_components: 3             # output dimensions
+  n_neighbors: 15             # UMAP neighborhood size
+  min_dist: 0.1               # UMAP minimum distance
+  metric: "euclidean"         # distance metric
+  perplexity: 30              # t-SNE perplexity (if using t-SNE)
+
+# Visualization Settings
+visualization:
+  mode: "point_cloud"         # point_cloud, manifold, graph, cymatics
+  
+  # Point cloud parameters
+  point_cloud:
+    max_points: 10000         # maximum particles
+    point_size: 3.0           # base size in pixels
+    lifetime_frames: 60       # fadeout duration (1 sec at 60fps)
+    amplitude_scale: 2.0      # multiplier for size modulation
+    color_mode: "pitch"       # pitch, tone, amplitude, spectral
+    
+  # 3D space configuration
+  space:
+    x_feature: "pitch"        # pitch, mfcc_0, chroma_0, time
+    y_feature: "timbre"       # aggregated MFCC representation
+    z_feature: "rhythm"       # onset strength or time
+    normalize: true           # scale to [-1, 1]
+    
+  # Camera settings
+  camera:
+    initial_distance: 5.0
+    rotation_speed: 0.5
+    zoom_sensitivity: 1.2
+    
+  # Rendering
+  rendering:
+    fps: 60
+    background_color: [0.05, 0.05, 0.15]  # dark blue
+    antialiasing: true
+    shadows: false            # expensive, disable for realtime
+
+# Connection Graph Settings
+graph:
+  similarity_threshold: 0.75  # 0-1, higher = fewer connections
+  max_connections: 100        # edges per node
+  edge_thickness: 1.0
+  edge_opacity: 0.3
+  connection_metric: "cosine" # cosine, euclidean, correlation
+
+# Cymatics Simulation
+cymatics:
+  wave_propagation: true
+  resonance_frequency: 440.0  # Hz - base frequency
+  damping_factor: 0.95
+  particle_response: 1.5      # sensitivity to waves
+
+# Generative Looping
+generative:
+  enable_variation: true
+  noise_amplitude: 0.1        # Perlin noise strength
+  interpolation_frames: 30    # smooth transitions
+  loop_duration: 10.0         # seconds
+  random_seed: null           # null for random, int for reproducible
+
+# Export Settings
+export:
+  video:
+    codec: "libx264"
+    bitrate: "5000k"
+    format: "mp4"
+  model:
+    format: "obj"             # obj, ply, stl
+    include_colors: true
+  image_sequence:
+    format: "png"
+    dpi: 300
+
+# Performance Optimization
+performance:
+  use_gpu: true               # if available (CUDA/OpenCL)
+  parallel_processing: true
+  chunk_size: 1024            # samples per processing batch
+  downsampling_factor: 1      # reduce resolution for realtime
+
+# Cultural Audio Settings
+cultural:
+  yoruba:
+    emphasize_tonal_contours: true
+    pitch_to_color: true      # map tones to hue
+    cadence_rhythm: true      # highlight rhythmic phrasing
+  
+  bird_songs:
+    high_frequency_boost: 1.5 # amplify chirp range
+    syllable_segmentation: true
+    
+  whale_calls:
+    low_frequency_boost: 2.0  # amplify moan range
+    long_phrase_detection: true
+
+# Dataset Paths
+datasets:
+  samples_dir: "audio_samples"
+  cache_dir: ".cache"
+  output_dir: "output"
+
+# Logging
+logging:
+  level: "INFO"               # DEBUG, INFO, WARNING, ERROR
+  log_file: "logs/visualizer.log"
+  console_output: true
