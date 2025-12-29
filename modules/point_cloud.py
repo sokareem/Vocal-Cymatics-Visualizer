@@ -6,9 +6,13 @@ Inspired by Lucio Arese's amplitude-modulated particle systems with lifetime fad
 """
 
 import numpy as np
-import pyvista as pv
 from typing import Dict, Optional, Tuple, List
 import colorsys
+
+try:
+    import pyvista as pv  # optional (requires VTK)
+except Exception:  # pragma: no cover
+    pv = None
 
 
 class PointCloudGenerator:
@@ -28,6 +32,10 @@ class PointCloudGenerator:
         self.lifetime_frames = config['visualization']['point_cloud']['lifetime_frames']
         self.amplitude_scale = config['visualization']['point_cloud']['amplitude_scale']
         self.color_mode = config['visualization']['point_cloud']['color_mode']
+
+        generative_cfg = config.get('generative', {})
+        seed = generative_cfg.get('random_seed', None)
+        self.rng = np.random.default_rng(seed)
         
         # Point state arrays
         self.positions = np.zeros((self.max_points, 3), dtype=np.float32)
@@ -62,10 +70,20 @@ class PointCloudGenerator:
         
         # Sample frames to avoid overwhelming with points
         frame_stride = max(1, n_frames // 100)  # ~100 new points per update
-        
+
         for i in range(0, n_frames, frame_stride):
-            self._add_point(features, i)
+            self.update_frame(features, i)
             
+        return self._get_active_points()
+
+    def update_frame(self, features: Dict, frame_idx: int) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """Update point cloud from a single feature frame.
+
+        This is the preferred method for 60fps-style particle lifetimes.
+        """
+        self.current_frame += 1
+        self._decay_lifetimes()
+        self._add_point(features, frame_idx)
         return self._get_active_points()
     
     def _add_point(self, features: Dict, frame_idx: int):
@@ -149,12 +167,12 @@ class PointCloudGenerator:
         # Add onset-based displacement (creates "bursts")
         if onset > 0.5:
             displacement = (onset - 0.5) * 0.3
-            angle = np.random.uniform(0, 2 * np.pi)
+            angle = float(self.rng.uniform(0, 2 * np.pi))
             x += displacement * np.cos(angle)
             y += displacement * np.sin(angle)
             
         # Add subtle noise for organic feel
-        noise = np.random.randn(3) * 0.05
+        noise = self.rng.standard_normal(3) * 0.05
         
         return np.array([x, y, z], dtype=np.float32) + noise
     
@@ -299,6 +317,12 @@ class PointCloud3DVisualizer:
         Args:
             window_size: Window dimensions (width, height)
         """
+        if pv is None:
+            raise RuntimeError(
+                "PyVista/VTK is not available in this environment. "
+                "Install optional dependencies (vtk + pyvista) or use the Streamlit/Plotly visualizer."
+            )
+
         self.plotter = pv.Plotter(window_size=window_size)
         self.plotter.set_background(self.background_color)
         

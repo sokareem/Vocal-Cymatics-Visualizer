@@ -35,3 +35,43 @@ Known issues / blockers:
 
 ### Next
 Proceed to Step 2 (Research & Analysis) with a focus on feature mappings and a reproducible, non-scraping-based approach (Instagram content may require login/anti-bot barriers).
+
+## 2025-12-29 — Step 2: Research & Analysis (initial)
+
+### Reference mechanics validated from public reel captions
+Song thrush reel (DKpXRp1NQ-h):
+- “Datapoint model modulated by amplitude oscillations”
+- “No fixed measurements on the axes”
+- Each point has:
+  - amplitude value (scale 0..1)
+  - emission lifetime measured in frames at 60 fps
+- Per-point fadeout timer used to avoid excessive density
+- Animation is generative and meant to loop indefinitely
+
+European starling reel (DKfIgFqtQZq):
+- Same per-point amplitude (0..1) and lifetime (frames @ 60fps) model
+- Notes about mimicry and possible polyphony; analyzed with an approach similar to contemporary music analysis
+
+### Implications for our implementation
+- Maintain a particle buffer where each particle has: position, color, amplitude, age_frames, lifetime_frames.
+- Rendering loop targets 60 fps; each update spawns new particles from the latest audio frame and ages/fades older ones.
+- Avoid fixed axes labeling; use normalized feature spaces and camera navigation to emphasize interpretive geometry.
+
+## 2025-12-29 — Step 3/4: Architecture + MVP implementation
+
+### Architecture delivered
+- Documented in `docs/architecture.md`.
+- Modular pipeline: input (file/mic) → feature extraction → resampling to target FPS → particle system → renderer/UI.
+
+### MVP delivered (offline + minimal realtime)
+- `main.py`: offline CLI builds an animated 3D point cloud and exports `output/point_cloud.html`.
+- `app_streamlit.py`: interactive upload-based visualization + minimal microphone prototype.
+
+### Key implementation choices
+- Default renderer is Plotly 3D (works reliably on Windows without VTK).
+- `modules/point_cloud.py` is now import-safe even if PyVista/VTK is unavailable.
+- Particle randomness is deterministic via `generative.random_seed` to support loopable generative playback.
+
+### Constraints encountered
+- `pyaudio` build fails on Windows due to missing PortAudio headers (`portaudio.h`); realtime input uses `sounddevice`.
+- `pyvista` requires `vtk` which may be unavailable for the current Python version; kept as optional.
