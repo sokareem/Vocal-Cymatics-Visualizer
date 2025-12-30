@@ -42,6 +42,12 @@ class AudioFeatureExtractor:
         self.pitch_method = config['features']['pitch']['method']
         self.fmin = config['features']['pitch']['fmin']
         self.fmax = config['features']['pitch']['fmax']
+
+        spectral_cfg = config.get('features', {}).get('spectral', {})
+        self.band_count = int(spectral_cfg.get('band_count', 8))
+
+        poly_cfg = config.get('features', {}).get('polyphony', {})
+        self.max_peaks_per_frame = int(max(1, poly_cfg.get('max_peaks_per_frame', 1)))
         
     def extract_all_features(self, y: np.ndarray, sr: Optional[int] = None) -> Dict:
         """
@@ -64,15 +70,11 @@ class AudioFeatureExtractor:
         # Normalize
         y = librosa.util.normalize(y)
         
-        features = {}
-        
-        # Time information
+        features: Dict = {}
+
+        # Duration (seconds)
         duration = len(y) / sr
-        n_frames = librosa.time_to_frames(duration, sr=sr, hop_length=self.hop_length)
-        features['time'] = librosa.frames_to_time(
-            np.arange(n_frames), sr=sr, hop_length=self.hop_length
-        )
-        features['duration'] = duration
+        features['duration'] = float(duration)
         
         # Extract pitch
         features['pitch'] = self._extract_pitch(y, sr)
@@ -97,6 +99,31 @@ class AudioFeatureExtractor:
         
         # Compute frame-by-frame aggregate representations
         features['timbre_aggregate'] = self._aggregate_mfcc(features['mfcc'])
+
+        # Frame alignment:
+        # Use amplitude as the stable reference frame count, and only align arrays
+        # that look like true frame-wise series (same length as amplitude, or +/- 1).
+        amp = features.get('amplitude', None)
+        n_frames = int(len(amp)) if isinstance(amp, np.ndarray) else 0
+
+        if n_frames > 0:
+            features['time'] = librosa.frames_to_time(
+                np.arange(n_frames), sr=sr, hop_length=self.hop_length
+            ).astype(np.float32)
+
+            for k, v in list(features.items()):
+                if not isinstance(v, np.ndarray):
+                    continue
+
+                # Skip non-frame series (e.g., beat_frames, beat_times) that do not match.
+                if v.ndim == 1:
+                    if v.shape[0] in {n_frames, n_frames + 1}:
+                        features[k] = v[:n_frames]
+                elif v.ndim == 2:
+                    if v.shape[1] in {n_frames, n_frames + 1}:
+                        features[k] = v[:, :n_frames]
+        else:
+            features['time'] = np.zeros(0, dtype=np.float32)
         
         return features
     
@@ -269,6 +296,67 @@ class AudioFeatureExtractor:
             np.sum(((freqs[:, None] - centroid_hz[None, :]) ** 2) * p, axis=0)
         )
         spectral['spectral_spread'] = spread.astype(np.float32)
+
+        # Dominant frequency band per frame (for color-by-band at emission time)
+        band_count = int(max(2, self.band_count))
+        # Use log-spaced bands from 50 Hz to Nyquist (fallback to linear if needed)
+        nyq = float(sr) / 2.0
+        lo_hz = 50.0
+        hi_hz = max(lo_hz * 1.01, nyq)
+        if hi_hz <= lo_hz * 1.02:
+            edges = np.linspace(0.0, nyq, band_count + 1, dtype=np.float32)
+        else:
+            edges = np.geomspace(lo_hz, hi_hz, band_count + 1).astype(np.float32)
+            edges[0] = 0.0
+            edges[-1] = nyq
+
+        # Assign each FFT bin to a band
+        band_ids = np.digitize(freqs, edges) - 1
+        band_ids = np.clip(band_ids, 0, band_count - 1)
+
+        # Energy per band per frame
+        band_energy = np.zeros((band_count, P.shape[1]), dtype=np.float32)
+        for b in range(band_count):
+            mask = band_ids == b
+            if np.any(mask):
+                band_energy[b] = np.sum(P[mask, :], axis=0)
+
+        dominant_band = np.argmax(band_energy, axis=0).astype(np.int32)
+        dominant_band_energy = np.max(band_energy, axis=0)
+        dominant_band_energy = (dominant_band_energy / (np.max(dominant_band_energy) + eps)).astype(np.float32)
+        spectral['spectral_band_index'] = dominant_band
+        spectral['spectral_band_energy'] = dominant_band_energy
+
+        # Dominant frequency (highest-energy bin)
+        dom_bin = np.argmax(P, axis=0)
+        spectral['spectral_dominant_freq_hz'] = freqs[dom_bin].astype(np.float32)
+
+        # Polyphonic peak tracking (approximate chords/harmonics)
+        # We expose top-K peak frequencies + relative magnitudes per frame.
+        k = int(max(1, self.max_peaks_per_frame))
+        k = int(min(k, P.shape[0]))
+        if k >= 2:
+            # Get top-k bins per frame (unordered), then sort descending by magnitude.
+            top_idx = np.argpartition(P, -k, axis=0)[-k:, :]
+            top_mag = np.take_along_axis(P, top_idx, axis=0)
+            order = np.argsort(top_mag, axis=0)[::-1, :]
+            top_idx = np.take_along_axis(top_idx, order, axis=0)
+            top_mag = np.take_along_axis(top_mag, order, axis=0)
+
+            maxP = (np.max(P, axis=0, keepdims=True) + eps).astype(np.float32)
+            top_mag_rel = (top_mag / maxP).astype(np.float32)
+            top_freq = freqs[top_idx].astype(np.float32)
+
+            # Clamp to pitch range for stability (leave 0 when out of range)
+            fmin = float(self.fmin)
+            fmax = float(self.fmax)
+            out_of_range = (top_freq < fmin) | (top_freq > fmax)
+            top_freq = np.where(out_of_range, 0.0, top_freq).astype(np.float32)
+            top_mag_rel = np.where(out_of_range, 0.0, top_mag_rel).astype(np.float32)
+
+            for i in range(k):
+                spectral[f"peak_freq_hz_{i}"] = top_freq[i]
+                spectral[f"peak_mag_rel_{i}"] = top_mag_rel[i]
 
         # Normalize centroid to [0, 1]
         if spectral['spectral_centroid'].max() > 0:

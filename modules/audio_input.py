@@ -5,6 +5,9 @@ Handles realtime microphone capture and file-based audio loading.
 Supports MP3, WAV, FLAC, and other formats via librosa.
 """
 
+import os
+import subprocess
+
 import numpy as np
 import sounddevice as sd
 import librosa
@@ -13,6 +16,79 @@ import threading
 from typing import Callable, Optional, Dict
 import warnings
 warnings.filterwarnings('ignore')
+
+
+def _decode_audio_with_ffmpeg(
+    filepath: str,
+    target_sr: int,
+    mono: bool,
+    offset: float = 0.0,
+    duration: Optional[float] = None,
+) -> tuple[np.ndarray, int]:
+    """Decode audio via ffmpeg into float32 PCM.
+
+    This is a fallback for formats that `librosa.load` may fail to decode on
+    Windows (notably `.m4a`) when system ffmpeg/GStreamer isn't available.
+    Uses `imageio-ffmpeg` to locate a bundled ffmpeg binary.
+    """
+    try:
+        import imageio_ffmpeg  # type: ignore
+    except Exception as e:  # pragma: no cover
+        raise RuntimeError(
+            "ffmpeg decoding is unavailable because `imageio-ffmpeg` is not installed. "
+            "Install it with: pip install imageio-ffmpeg"
+        ) from e
+
+    ffmpeg_exe = imageio_ffmpeg.get_ffmpeg_exe()
+    if not ffmpeg_exe or not os.path.exists(ffmpeg_exe):
+        raise RuntimeError(
+            "Could not locate an ffmpeg executable via `imageio-ffmpeg`. "
+            "Try reinstalling: pip install --force-reinstall imageio-ffmpeg"
+        )
+
+    channels = 1 if mono else 2
+    cmd = [
+        ffmpeg_exe,
+        "-v",
+        "error",
+    ]
+
+    if offset and offset > 0:
+        cmd += ["-ss", str(float(offset))]
+
+    cmd += ["-i", filepath]
+
+    if duration is not None:
+        cmd += ["-t", str(float(duration))]
+
+    cmd += [
+        "-vn",
+        "-ac",
+        str(int(channels)),
+        "-ar",
+        str(int(target_sr)),
+        "-f",
+        "f32le",
+        "-acodec",
+        "pcm_f32le",
+        "pipe:1",
+    ]
+
+    proc = subprocess.run(cmd, capture_output=True)
+    if proc.returncode != 0:
+        stderr = (proc.stderr or b"").decode("utf-8", errors="replace").strip()
+        raise RuntimeError(f"ffmpeg failed to decode audio: {stderr or 'unknown error'}")
+
+    raw = proc.stdout or b""
+    if not raw:
+        raise RuntimeError("ffmpeg produced no audio samples")
+
+    audio = np.frombuffer(raw, dtype=np.float32)
+    if channels > 1:
+        audio = audio.reshape((-1, channels))
+        audio = audio.mean(axis=1).astype(np.float32) if mono else audio.astype(np.float32)
+
+    return audio.astype(np.float32), int(target_sr)
 
 
 class RealtimeAudioInput:
@@ -150,23 +226,43 @@ class FileAudioLoader:
         Returns:
             Tuple of (audio_data, sample_rate)
         """
+        mono = (self.channels == 1)
         try:
-            # Load with librosa (handles many formats)
+            # Prefer librosa's loader (fast path for wav/flac/ogg and when backend is available).
             y, sr = librosa.load(
                 filepath,
                 sr=self.sample_rate,
-                mono=(self.channels == 1),
+                mono=mono,
                 offset=offset,
-                duration=duration
+                duration=duration,
             )
-            
+
             print(f"📂 Loaded: {filepath}")
             print(f"   Duration: {len(y)/sr:.2f}s, Sample rate: {sr}Hz")
-            
+
             return y, sr
-            
-        except Exception as e:
-            raise RuntimeError(f"Failed to load audio file {filepath}: {e}")
+        except Exception as e_librosa:
+            # Fallback for formats like m4a that often fail without system ffmpeg.
+            ext = os.path.splitext(filepath)[1].lower()
+            ffmpeg_worth_trying = ext in {".m4a", ".mp3", ".aac", ".mp4", ".mkv", ".wma", ".aiff", ".aif"}
+            if not ffmpeg_worth_trying:
+                raise RuntimeError(f"Failed to load audio file {filepath}: {e_librosa}")
+
+            try:
+                y, sr = _decode_audio_with_ffmpeg(
+                    filepath,
+                    target_sr=int(self.sample_rate),
+                    mono=mono,
+                    offset=float(offset),
+                    duration=duration,
+                )
+                print(f"📂 Loaded via ffmpeg: {filepath}")
+                print(f"   Duration: {len(y)/sr:.2f}s, Sample rate: {sr}Hz")
+                return y, sr
+            except Exception as e_ffmpeg:
+                raise RuntimeError(
+                    f"Failed to load audio file {filepath}: {e_librosa} | ffmpeg fallback also failed: {e_ffmpeg}"
+                )
             
     def load_audio_chunks(self, filepath: str, 
                           chunk_duration: float = 1.0) -> list[np.ndarray]:
@@ -281,8 +377,10 @@ class AudioBufferManager:
             num_samples = min(int(duration * self.sample_rate), self.buffer_size)
             
         if self.total_samples < self.buffer_size:
-            # Haven't wrapped yet
-            return self.buffer[:num_samples].copy()
+            # Haven't wrapped yet - return the most recent samples
+            end = min(self.total_samples, self.buffer_size)
+            start = max(0, end - num_samples)
+            return self.buffer[start:end].copy()
         else:
             # Wrapped - reconstruct chronological order
             result = np.zeros(num_samples, dtype=np.float32)

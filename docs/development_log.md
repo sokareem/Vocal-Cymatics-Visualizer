@@ -91,3 +91,13 @@ European starling reel (DKfIgFqtQZq):
 - `spectral_slope`
 - `spectral_crest`
 - `spectral_spread`
+
+## 2025-12-29 — Datapoint model parity (Lucio-style)
+
+Implemented per-point fields to match the captioned datapoint model:
+- **Color** indicates dominant frequency band at emission (`spectral_band_index`, computed from band energies)
+- **Amplitude** value in [0,1]
+- **Lifetime** exposed in seconds (derived from frames @ configured FPS)
+- **Absolute emission time** exposed in seconds (from the feature `time` vector)
+
+These fields are shown via hover tooltips in Plotly 3D views.

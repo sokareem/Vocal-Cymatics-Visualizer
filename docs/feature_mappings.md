@@ -7,11 +7,21 @@ Goal: translate audio into a **loopable, generative, interactive 3D model** that
 - For offline analysis, compute features on fixed windows aligned to $\Delta t = 1/60$ seconds.
 - For realtime analysis, accumulate microphone samples into ~16.67ms chunks and update the visual once per chunk.
 
-Each emitted particle carries:
-- `amp`: normalized RMS amplitude in $[0,1]$
-- `lifetime_frames`: base lifetime scaled by amplitude
-- `age_frames`: increments each frame
-- `alpha`: fadeout based on `age_frames / lifetime_frames`
+Each emitted point carries the minimal “Lucio schema” (hardware optimized):
+- `emission_time_sec` (float)
+- `lifetime_sec` (float; derived from amplitude)
+- `amplitude` (float 0..1; drives size and opacity)
+- `spectral_color_index` (int; 0..3, dominant band bucket)
+
+## Lucio-style per-point fields (implemented)
+Each data point now has (available in 3D hover tooltips):
+- **Color**: dominant frequency band at emission time (`spectral_band_index`)
+- **Amplitude**: 0..1 (`amplitude`)
+- **Lifetime**: seconds since emission / total lifetime (derived from frames @ 60fps)
+- **Emission time**: absolute emission time in seconds (`time`)
+
+To enable band-based coloring in the point cloud:
+- Set `visualization.point_cloud.color_mode: "frequency_band"` in `config.yaml`.
 
 ## Core audio features
 ### 1) Amplitude (energy)
@@ -46,13 +56,21 @@ Each emitted particle carries:
   - `z` coordinate = onset strength (or time-wrapped phase for looping)
   - global “pulse” driver = beat phase, modulating particle drift
 
-## Connectivity (“dialogues”)
-- Compute a similarity graph over recent frames (sliding window):
-  - feature vector: MFCC + chroma + spectral centroid + pitch
-  - similarity: cosine
-  - connect each node to k nearest neighbors above threshold
-- Visual:
-  - edges as faint lines between recent particles (decay with age)
+## Connectivity (hardware-critical)
+CRITICAL: do **not** compute similarity graphs (KNN / nearest neighbors). That becomes too slow on CPU.
+
+Use **sequential connectivity**:
+- Point $t$ connects to point $t-1$.
+- This produces the ribbon / wireframe look at O(n) cost.
+
+## Pruning (hardware-critical)
+Points must be removed from the active set (not just made transparent).
+
+In every frame update, delete any point where:
+- `current_time_sec > emission_time_sec + lifetime_sec + fade_margin_sec`
+
+Hard cap:
+- never display more than **2000 active points**. If the cap is hit, drop oldest first.
 
 ## Cymatics-inspired motion field (later phase)
 - Maintain a simple wave field that displaces particles:

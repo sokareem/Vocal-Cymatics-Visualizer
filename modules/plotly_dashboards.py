@@ -1,12 +1,16 @@
 from __future__ import annotations
 
-from typing import Dict, Iterable
+from typing import Dict, Iterable, Optional, Tuple
 
 import numpy as np
 import plotly.graph_objects as go
 
 
-def make_vocal_signature_radar(features: Dict, title: str = "Vocal signature") -> go.Figure:
+def make_vocal_signature_radar(
+    features: Dict,
+    title: str = "Vocal signature",
+    time_range: Optional[Tuple[float, float]] = None,
+) -> go.Figure:
     """Radar chart summarizing a clip with normalized scalar stats.
 
     Uses means of selected frame-wise features and scales each axis to [0,1]
@@ -14,20 +18,34 @@ def make_vocal_signature_radar(features: Dict, title: str = "Vocal signature") -
     """
 
     # Candidate axes (frame-wise arrays)
+    # Mapping technical terms to layman terms for better understandability
     axes = [
-        ("spectral_entropy", "Spectral entropy"),
-        ("spectral_skewness", "Spectral skewness"),
-        ("spectral_flatness", "Spectral flatness"),
-        ("spectral_slope", "Spectral slope"),
-        ("spectral_centroid", "Spectral centroid"),
-        ("spectral_spread", "Spectral spread"),
-        ("spectral_crest", "Spectral crest"),
-        ("onset_strength", "Onset strength"),
-        ("amplitude", "Amplitude"),
+        ("spectral_entropy", "Complexity (Entropy)"),
+        ("spectral_skewness", "Asymmetry (Skew)"),
+        ("spectral_flatness", "Noisiness (Flatness)"),
+        ("spectral_slope", "Darkness (Slope)"),
+        ("spectral_centroid", "Brightness (Centroid)"),
+        ("spectral_spread", "Bandwidth (Spread)"),
+        ("spectral_crest", "Peakiness (Crest)"),
+        ("onset_strength", "Impact (Onset)"),
+        ("amplitude", "Loudness (RMS)"),
     ]
 
     values = []
     labels = []
+
+    t = np.asarray(features.get("time", []), dtype=np.float32)
+
+    def _slice_for_range(arr: np.ndarray) -> np.ndarray:
+        if time_range is None:
+            return arr
+        if t.ndim != 1 or t.size != arr.size:
+            return arr
+        t0, t1 = float(time_range[0]), float(time_range[1])
+        mask = (t >= t0) & (t <= t1)
+        if not np.any(mask):
+            return arr
+        return arr[mask]
 
     for key, label in axes:
         if key not in features or not isinstance(features[key], np.ndarray):
@@ -36,10 +54,14 @@ def make_vocal_signature_radar(features: Dict, title: str = "Vocal signature") -
         if arr.ndim != 1 or arr.size < 4:
             continue
 
+        arr_window = _slice_for_range(arr)
+        if arr_window.ndim != 1 or arr_window.size < 2:
+            arr_window = arr
+
         # Robust normalize within-clip for comparability.
         lo = float(np.percentile(arr, 5))
         hi = float(np.percentile(arr, 95))
-        mean = float(np.mean(arr))
+        mean = float(np.mean(arr_window))
         if hi - lo < 1e-8:
             norm = 0.5
         else:
@@ -62,22 +84,32 @@ def make_vocal_signature_radar(features: Dict, title: str = "Vocal signature") -
                 theta=labels,
                 fill="toself",
                 name="signature",
+                line_color="#00cc96",
+                fillcolor="rgba(0, 204, 150, 0.3)",
             )
         ],
         layout=go.Layout(
             title=title,
+            template="plotly_dark",
             polar=dict(
-                radialaxis=dict(visible=True, range=[0, 1]),
+                radialaxis=dict(visible=True, range=[0, 1], showticklabels=False),
+                angularaxis=dict(direction="clockwise"),
             ),
             showlegend=False,
-            margin=dict(l=20, r=20, t=40, b=20),
+            margin=dict(l=40, r=40, t=40, b=20),
+            height=350,
         ),
     )
 
     return fig
 
 
-def make_timeseries_figure(features: Dict, keys: Iterable[str], title: str) -> go.Figure:
+def make_timeseries_figure(
+    features: Dict,
+    keys: Iterable[str],
+    title: str,
+    cursor_time: Optional[float] = None,
+) -> go.Figure:
     t = np.asarray(features.get("time", []), dtype=np.float32)
     fig = go.Figure()
 
@@ -95,10 +127,23 @@ def make_timeseries_figure(features: Dict, keys: Iterable[str], title: str) -> g
 
     fig.update_layout(
         title=title,
+        template="plotly_dark",
         margin=dict(l=20, r=20, t=40, b=20),
         height=260,
-        legend=dict(orientation="h"),
+        legend=dict(orientation="h", y=1.1),
+        xaxis=dict(title="Time (s)"),
     )
+
+    if cursor_time is not None and t.size > 0:
+        try:
+            fig.add_vline(
+                x=float(cursor_time),
+                line_width=2,
+                line_dash="dot",
+                line_color="rgba(255,255,255,0.55)",
+            )
+        except Exception:
+            pass
     return fig
 
 
@@ -137,9 +182,9 @@ def make_feature_space_3d(features: Dict, x_key: str, y_key: str, z_key: str, co
                     size=3,
                     color=c,
                     colorscale="Turbo",
-                    opacity=0.9,
+                    opacity=0.8,
                     showscale=True,
-                    colorbar=dict(title=color_key),
+                    colorbar=dict(title=color_key, len=0.8),
                 ),
             )
         ]
@@ -147,10 +192,11 @@ def make_feature_space_3d(features: Dict, x_key: str, y_key: str, z_key: str, co
 
     fig.update_layout(
         title=title,
+        template="plotly_dark",
         scene=dict(
-            xaxis=dict(title=x_key),
-            yaxis=dict(title=y_key),
-            zaxis=dict(title=z_key),
+            xaxis=dict(title=x_key, backgroundcolor="rgba(0,0,0,0)"),
+            yaxis=dict(title=y_key, backgroundcolor="rgba(0,0,0,0)"),
+            zaxis=dict(title=z_key, backgroundcolor="rgba(0,0,0,0)"),
         ),
         margin=dict(l=0, r=0, t=40, b=0),
         height=420,

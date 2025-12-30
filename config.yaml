@@ -31,6 +31,13 @@ features:
     compute_rolloff: true
     compute_bandwidth: true
     compute_contrast: true
+    band_count: 4             # dominant frequency bands used for color index (Low/Low-Mid/High-Mid/High)
+
+  # Polyphony (multi-tone) approximation
+  # Extracts up to N spectral peaks per frame so chords/harmonics can branch in the point cloud.
+  polyphony:
+    max_peaks_per_frame: 3
+    min_peak_rel: 0.35        # relative to per-frame max spectral power
     
   # Rhythm/tempo
   rhythm:
@@ -40,7 +47,7 @@ features:
 
 # Manifold Reduction Settings
 manifold:
-  method: "umap"              # umap, tsne, or pca
+  method: "pca"               # umap, tsne, or pca
   n_components: 3             # output dimensions
   n_neighbors: 15             # UMAP neighborhood size
   min_dist: 0.1               # UMAP minimum distance
@@ -53,11 +60,14 @@ visualization:
   
   # Point cloud parameters
   point_cloud:
-    max_points: 10000         # maximum particles
-    point_size: 3.0           # base size in pixels
-    lifetime_frames: 60       # fadeout duration (1 sec at 60fps)
-    amplitude_scale: 2.0      # multiplier for size modulation
-    color_mode: "pitch"       # pitch, tone, amplitude, spectral
+    max_points: 2000          # capped for limited RAM
+    base_lifetime_sec: 0.6
+    lifetime_amp_scale_sec: 1.2
+    emit_threshold: 0.10
+    color_mode: "frequency_band"  # stored as integer band index (renderer maps to colors)
+
+  # Connectivity / topology
+  connectivity: "sequential"  # connect t to t-1 (O(n))
     
   # 3D space configuration
   space:
@@ -117,10 +127,14 @@ export:
 
 # Performance Optimization
 performance:
-  use_gpu: true               # if available (CUDA/OpenCL)
+  max_points: 2000
+  fps: 60
+  render_mode: "offline"      # default to offline rendering if browser lags
+  dimensionality_reduction: "pca"
+  use_gpu: false
   parallel_processing: true
-  chunk_size: 1024            # samples per processing batch
-  downsampling_factor: 1      # reduce resolution for realtime
+  fade_margin_sec: 0.10
+  spectral_color_bands: 4
 
 # Cultural Audio Settings
 cultural:

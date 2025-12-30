@@ -19,6 +19,8 @@ This is a modular audio→features→geometry pipeline designed to support:
   - `AudioPreprocessor`: noise reduction + normalization helpers
 - [modules/feature_resampling.py](modules/feature_resampling.py)
   - resamples frame-based features to a target visualization FPS (default 60)
+  - IMPORTANT: amplitude is resampled with max-pooling per 1/60s window to preserve transients
+  - adds optional PCA timbre components (`timbre_pca_0`, `timbre_pca_1`) from MFCC for fast CPU mapping
 
 ### Visualization
 - Particle system + mapping
@@ -38,10 +40,10 @@ This is a modular audio→features→geometry pipeline designed to support:
 2) Extract frame-wise features (pitch, RMS, MFCC aggregate, onset)
 3) Resample features to 60fps-style frames
 4) For each visual frame:
-   - emit particles based on amplitude
-   - assign per-particle lifetime in frames
-   - apply fadeout/decay to manage density
-5) Render as a loopable, navigable 3D point cloud
+  - prune expired points (strict deletion from active set)
+  - emit a point if amplitude exceeds threshold
+  - enforce a hard cap on active points (default 2000)
+5) Render as a loopable 3D ribbon with sequential connectivity (t connects to t-1)
 
 ## Known constraints (Windows)
 - `pyaudio` often fails without PortAudio headers; we use `sounddevice`.

@@ -1,13 +1,20 @@
-"""
-Point Cloud Visualization Module
+"""Point cloud / ribbon geometry.
 
-Generates and animates 3D point clouds from audio features.
-Inspired by Lucio Arese's amplitude-modulated particle systems with lifetime fadeouts.
+Hardware-optimized for Windows laptops with integrated graphics:
+- 60fps update model
+- Sequential connectivity (t connects to t-1), O(n)
+- Rolling buffer + strict pruning (expired points removed)
+- Hard cap on active points (default 2000)
+
+Per-point schema is intentionally minimal:
+- emission_time_sec (float)
+- lifetime_sec (float)
+- amplitude (float)
+- spectral_color_index (int)
 """
 
 import numpy as np
-from typing import Dict, Optional, Tuple, List
-import colorsys
+from typing import Dict, Tuple
 
 try:
     import pyvista as pv  # optional (requires VTK)
@@ -27,236 +34,251 @@ class PointCloudGenerator:
         Args:
             config: Visualization configuration
         """
-        self.max_points = config['visualization']['point_cloud']['max_points']
-        self.point_size = config['visualization']['point_cloud']['point_size']
-        self.lifetime_frames = config['visualization']['point_cloud']['lifetime_frames']
-        self.amplitude_scale = config['visualization']['point_cloud']['amplitude_scale']
-        self.color_mode = config['visualization']['point_cloud']['color_mode']
+        perf = config.get("performance", {})
+        viz_pc = config["visualization"]["point_cloud"]
 
-        generative_cfg = config.get('generative', {})
-        seed = generative_cfg.get('random_seed', None)
+        self.fps = int(perf.get("fps", config["visualization"]["rendering"].get("fps", 60)))
+        self.max_points = int(perf.get("max_points", viz_pc.get("max_points", 2000)))
+        self.fade_margin_sec = float(perf.get("fade_margin_sec", 0.10))
+
+        # Lifetime model (seconds)
+        self.base_lifetime_sec = float(viz_pc.get("base_lifetime_sec", 0.6))
+        self.lifetime_amp_scale_sec = float(viz_pc.get("lifetime_amp_scale_sec", 1.2))
+        self.emit_threshold = float(viz_pc.get("emit_threshold", 0.10))
+
+        spectral_cfg = config.get("features", {}).get("spectral", {})
+        self.band_count = int(spectral_cfg.get("band_count", 4))
+        # For the Lucio schema: store a small integer color index.
+        self.spectral_color_bands = int(perf.get("spectral_color_bands", 4))
+
+        pitch_cfg = config.get("features", {}).get("pitch", {})
+        self.fmin_hz = float(pitch_cfg.get("fmin", 50.0))
+        self.fmax_hz = float(pitch_cfg.get("fmax", 8000.0))
+
+        poly_cfg = config.get("features", {}).get("polyphony", {})
+        self.max_peaks_per_frame = int(max(1, poly_cfg.get("max_peaks_per_frame", 1)))
+        self.min_peak_rel = float(poly_cfg.get("min_peak_rel", 0.35))
+
+        # Precompute frequency band edges for per-peak color indexing.
+        sr = float(config.get("audio", {}).get("sample_rate", 22050))
+        nyq = float(sr) / 2.0
+        lo_hz = 50.0
+        hi_hz = max(lo_hz * 1.01, nyq)
+        band_count = int(max(2, self.band_count))
+        if hi_hz <= lo_hz * 1.02:
+            self._band_edges = np.linspace(0.0, nyq, band_count + 1, dtype=np.float32)
+        else:
+            edges = np.geomspace(lo_hz, hi_hz, band_count + 1).astype(np.float32)
+            edges[0] = 0.0
+            edges[-1] = nyq
+            self._band_edges = edges
+
+        generative_cfg = config.get("generative", {})
+        seed = generative_cfg.get("random_seed", None)
         self.rng = np.random.default_rng(seed)
-        
-        # Point state arrays
-        self.positions = np.zeros((self.max_points, 3), dtype=np.float32)
-        self.colors = np.zeros((self.max_points, 3), dtype=np.float32)
-        self.sizes = np.zeros(self.max_points, dtype=np.float32)
-        self.lifetimes = np.zeros(self.max_points, dtype=np.int32)  # frames remaining
-        self.active_mask = np.zeros(self.max_points, dtype=bool)
-        
-        self.current_frame = 0
-        self.point_cursor = 0  # circular buffer position
-        
-    def update(self, features: Dict) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
-        """
-        Update point cloud with new audio features.
-        
-        Args:
-            features: Dictionary of extracted audio features
-            
-        Returns:
-            Tuple of (positions, colors, sizes) for active points
-        """
-        self.current_frame += 1
-        
-        # Decay existing particles
-        self._decay_lifetimes()
-        
-        # Add new points based on features
-        n_frames = len(features.get('amplitude', []))
-        
-        if n_frames == 0:
-            return self._get_active_points()
-        
-        # Sample frames to avoid overwhelming with points
-        frame_stride = max(1, n_frames // 100)  # ~100 new points per update
 
+        # Rolling buffer arrays
+        self.positions = np.zeros((self.max_points, 3), dtype=np.float32)
+        self.emission_time_sec = np.zeros(self.max_points, dtype=np.float32)
+        self.lifetime_sec = np.zeros(self.max_points, dtype=np.float32)
+        self.amplitude = np.zeros(self.max_points, dtype=np.float32)
+        self.spectral_color_index = np.zeros(self.max_points, dtype=np.int16)
+        self.active_mask = np.zeros(self.max_points, dtype=bool)
+
+        self.point_cursor = 0
+        
+    def update(self, features: Dict) -> tuple[np.ndarray, Dict[str, np.ndarray]]:
+        """Batch update from a sequence of frames.
+
+        Returns active positions + minimal metadata dict.
+        """
+        n_frames = int(len(features.get("amplitude", [])))
+        if n_frames <= 0:
+            return self.get_active()
+
+        # ~100 emissions per call at most
+        frame_stride = max(1, n_frames // 100)
         for i in range(0, n_frames, frame_stride):
             self.update_frame(features, i)
-            
-        return self._get_active_points()
 
-    def update_frame(self, features: Dict, frame_idx: int) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
-        """Update point cloud from a single feature frame.
+        return self.get_active()
 
-        This is the preferred method for 60fps-style particle lifetimes.
+    def update_frame(self, features: Dict, frame_idx: int) -> tuple[np.ndarray, Dict[str, np.ndarray]]:
+        """Update from a single 60fps frame.
+
+        - Prunes expired points.
+        - Optionally emits a new point for this frame.
+        - Returns the active ribbon state.
         """
-        self.current_frame += 1
-        self._decay_lifetimes()
-        self._add_point(features, frame_idx)
-        return self._get_active_points()
-    
-    def _add_point(self, features: Dict, frame_idx: int):
+        t = float(self._get_feature_value(features, "time", frame_idx, default=float(frame_idx) / float(max(self.fps, 1))))
+        self._prune(t)
+        self._maybe_emit(features, frame_idx, t)
+        return self.get_active()
+
+    def emit_points_for_frame(self, features: Dict, frame_idx: int, t: float | None = None) -> tuple[np.ndarray, Dict[str, np.ndarray]]:
+        """Compute emitted points for a single frame without mutating the rolling buffer.
+
+        Returns (positions Kx3, meta dict) where meta uses the minimal Lucio schema.
         """
-        Add a single point from audio frame.
-        
-        Args:
-            features: Feature dictionary
-            frame_idx: Frame index in feature arrays
-        """
-        # Extract frame features
-        pitch = self._get_feature_value(features, 'pitch', frame_idx, default=0.0)
-        amplitude = self._get_feature_value(features, 'amplitude', frame_idx, default=0.5)
-        timbre = self._get_feature_value(features, 'timbre_aggregate', frame_idx, default=0.5)
-        onset = self._get_feature_value(features, 'onset_strength', frame_idx, default=0.0)
-        
-        # Skip very quiet frames
-        if amplitude < 0.1:
-            return
-            
-        # Position mapping
-        position = self._map_position(
-            pitch=pitch,
-            timbre=timbre,
-            onset=onset,
-            frame_idx=frame_idx,
-            total_frames=len(features.get('amplitude', [1]))
+        if t is None:
+            t = float(self._get_feature_value(features, "time", frame_idx, default=float(frame_idx) / float(max(self.fps, 1))))
+
+        amp = float(self._get_feature_value(features, "amplitude", frame_idx, default=0.0))
+        if amp < self.emit_threshold:
+            return (
+                np.zeros((0, 3), dtype=np.float32),
+                {
+                    "emission_time_sec": np.zeros(0, dtype=np.float32),
+                    "lifetime_sec": np.zeros(0, dtype=np.float32),
+                    "amplitude": np.zeros(0, dtype=np.float32),
+                    "spectral_color_index": np.zeros(0, dtype=np.int16),
+                },
+            )
+
+        y = float(
+            self._get_feature_value(
+                features,
+                "timbre_pca_0",
+                frame_idx,
+                default=self._get_feature_value(features, "timbre_aggregate", frame_idx, default=0.0),
+            )
         )
-        
-        # Color mapping
-        color = self._map_color(
-            pitch=pitch,
-            timbre=timbre,
-            amplitude=amplitude,
-            mode=self.color_mode
-        )
-        
-        # Size based on amplitude
-        size = self.point_size * (1 + amplitude * self.amplitude_scale)
-        
-        # Lifetime based on amplitude (louder = lasts longer)
-        lifetime = int(self.lifetime_frames * (0.5 + 0.5 * amplitude))
-        
-        # Write to circular buffer
-        idx = self.point_cursor
-        self.positions[idx] = position
-        self.colors[idx] = color
-        self.sizes[idx] = size
-        self.lifetimes[idx] = lifetime
-        self.active_mask[idx] = True
-        
-        # Advance cursor
-        self.point_cursor = (self.point_cursor + 1) % self.max_points
-    
-    def _map_position(self, pitch: float, timbre: float, onset: float,
-                      frame_idx: int, total_frames: int) -> np.ndarray:
-        """
-        Map audio features to 3D position.
-        
-        Args:
-            pitch: Pitch value (Hz or normalized)
-            timbre: Timbre value (0-1)
-            onset: Onset strength (0-1)
-            frame_idx: Current frame index
-            total_frames: Total number of frames
-            
-        Returns:
-            3D position array [x, y, z]
-        """
-        # Normalize pitch (assuming 0-8000 Hz range, with 0 = unvoiced)
-        if pitch > 0:
-            pitch_norm = np.clip(pitch / 8000.0, 0, 1)
-        else:
-            pitch_norm = 0.5  # center unvoiced
-            
-        # Map to axes
-        x = (pitch_norm - 0.5) * 2  # pitch: -1 to 1
-        y = (timbre - 0.5) * 2       # timbre: -1 to 1
-        z = (frame_idx / max(total_frames, 1)) * 2 - 1  # time: -1 to 1
-        
-        # Add onset-based displacement (creates "bursts")
-        if onset > 0.5:
-            displacement = (onset - 0.5) * 0.3
-            angle = float(self.rng.uniform(0, 2 * np.pi))
-            x += displacement * np.cos(angle)
-            y += displacement * np.sin(angle)
-            
-        # Add subtle noise for organic feel
-        noise = self.rng.standard_normal(3) * 0.05
-        
-        return np.array([x, y, z], dtype=np.float32) + noise
-    
-    def _map_color(self, pitch: float, timbre: float, amplitude: float,
-                   mode: str = 'pitch') -> np.ndarray:
-        """
-        Map audio features to RGB color.
-        
-        Args:
-            pitch: Pitch value
-            timbre: Timbre value (0-1)
-            amplitude: Amplitude value (0-1)
-            mode: Color mapping mode ('pitch', 'tone', 'amplitude', 'spectral')
-            
-        Returns:
-            RGB color array [r, g, b] in range [0, 1]
-        """
-        if mode == 'pitch':
-            # Map pitch to hue (low = red, high = blue)
-            if pitch > 0:
-                pitch_norm = np.clip(pitch / 8000.0, 0, 1)
+        z = float(self._get_feature_value(features, "timbre_pca_1", frame_idx, default=0.0))
+
+        freqs: list[float] = []
+        # Prefer polyphonic peaks if present.
+        for i in range(int(self.max_peaks_per_frame)):
+            fk = f"peak_freq_hz_{i}"
+            mk = f"peak_mag_rel_{i}"
+            if fk not in features or mk not in features:
+                continue
+            f_hz = float(self._get_feature_value(features, fk, frame_idx, default=0.0))
+            m_rel = float(self._get_feature_value(features, mk, frame_idx, default=0.0))
+            if f_hz <= 0.0 or m_rel < float(self.min_peak_rel):
+                continue
+            if f_hz < float(self.fmin_hz) or f_hz > float(self.fmax_hz):
+                continue
+            freqs.append(f_hz)
+
+        # Fallback to monophonic pitch.
+        if not freqs:
+            pitch = float(self._get_feature_value(features, "pitch", frame_idx, default=0.0))
+            if pitch > 0.0:
+                freqs = [pitch]
+
+        if not freqs:
+            return (
+                np.zeros((0, 3), dtype=np.float32),
+                {
+                    "emission_time_sec": np.zeros(0, dtype=np.float32),
+                    "lifetime_sec": np.zeros(0, dtype=np.float32),
+                    "amplitude": np.zeros(0, dtype=np.float32),
+                    "spectral_color_index": np.zeros(0, dtype=np.int16),
+                },
+            )
+
+        life = float(self.base_lifetime_sec + self.lifetime_amp_scale_sec * float(np.clip(amp, 0.0, 1.0)))
+        n = int(len(freqs))
+        pos_out = np.zeros((n, 3), dtype=np.float32)
+        emit_t_out = np.full(n, float(t), dtype=np.float32)
+        life_out = np.full(n, float(life), dtype=np.float32)
+        amp_out = np.full(n, float(np.clip(amp, 0.0, 1.0)), dtype=np.float32)
+        cidx_out = np.zeros(n, dtype=np.int16)
+
+        denom = float(max(self.fmax_hz, 1.0))
+        for j, f_hz in enumerate(freqs):
+            freq_norm = float(np.clip(float(f_hz) / denom, 0.0, 1.0))
+            x = (freq_norm - 0.5) * 2.0
+
+            jitter = self.rng.standard_normal(3).astype(np.float32) * 0.02
+            if n > 1:
+                spread = (float(j) - 0.5 * float(n - 1)) / float(max(n - 1, 1))
+                branch_off = np.array([0.0, 0.06 * spread, -0.06 * spread], dtype=np.float32)
             else:
-                pitch_norm = 0.5
-                
-            hue = pitch_norm * 0.66  # 0 (red) to 0.66 (blue)
-            saturation = 0.8
-            value = 0.5 + 0.5 * amplitude
-            
-        elif mode == 'tone':
-            # Map timbre to hue
-            hue = timbre * 0.8
-            saturation = 0.7
-            value = 0.5 + 0.5 * amplitude
-            
-        elif mode == 'amplitude':
-            # Grayscale based on amplitude
-            hue = 0
-            saturation = 0
-            value = amplitude
-            
-        elif mode == 'spectral':
-            # Spectral-like mapping (purple to red)
-            hue = 0.75 - timbre * 0.5  # purple to red
-            saturation = 0.9
-            value = amplitude
-            
-        else:
-            # Default: white
-            return np.array([1.0, 1.0, 1.0], dtype=np.float32)
-            
-        # Convert HSV to RGB
-        r, g, b = colorsys.hsv_to_rgb(hue, saturation, value)
-        
-        return np.array([r, g, b], dtype=np.float32)
-    
-    def _decay_lifetimes(self):
-        """Decay lifetimes of existing points and deactivate expired ones."""
-        # Decrement lifetimes
-        self.lifetimes[self.active_mask] -= 1
-        
-        # Deactivate expired points
-        expired = self.lifetimes <= 0
-        self.active_mask[expired] = False
-        
-        # Apply fadeout to colors and sizes
-        for idx in np.where(self.active_mask)[0]:
-            fade_factor = self.lifetimes[idx] / self.lifetime_frames
-            self.colors[idx] *= fade_factor
-            self.sizes[idx] *= (0.5 + 0.5 * fade_factor)
-    
-    def _get_active_points(self) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
-        """
-        Get data for currently active points.
-        
-        Returns:
-            Tuple of (positions, colors, sizes)
-        """
-        active_indices = self.active_mask
-        
+                branch_off = np.zeros(3, dtype=np.float32)
+
+            pos_out[j] = np.array([x, float(y), float(z)], dtype=np.float32) + jitter + branch_off
+
+            band_idx = int(np.digitize(np.array([float(f_hz)], dtype=np.float32), self._band_edges)[0] - 1)
+            band_idx = int(np.clip(band_idx, 0, max(1, int(self.band_count)) - 1))
+            q = int(np.floor((float(band_idx) / float(max(1, int(self.band_count)))) * float(self.spectral_color_bands)))
+            cidx_out[j] = int(np.clip(q, 0, self.spectral_color_bands - 1))
+
         return (
-            self.positions[active_indices].copy(),
-            self.colors[active_indices].copy(),
-            self.sizes[active_indices].copy()
+            pos_out,
+            {
+                "emission_time_sec": emit_t_out,
+                "lifetime_sec": life_out,
+                "amplitude": amp_out,
+                "spectral_color_index": cidx_out,
+            },
         )
+    
+    def _maybe_emit(self, features: Dict, frame_idx: int, t: float) -> None:
+        pos, meta = self.emit_points_for_frame(features, frame_idx, t=t)
+        if pos.shape[0] == 0:
+            return
+
+        emit_t = np.asarray(meta.get("emission_time_sec", np.zeros(pos.shape[0])), dtype=np.float32)
+        life = np.asarray(meta.get("lifetime_sec", np.zeros(pos.shape[0])), dtype=np.float32)
+        amp = np.asarray(meta.get("amplitude", np.zeros(pos.shape[0])), dtype=np.float32)
+        cidx = np.asarray(meta.get("spectral_color_index", np.zeros(pos.shape[0])), dtype=np.int16)
+
+        for j in range(pos.shape[0]):
+            idx = int(self.point_cursor)
+            self.positions[idx] = np.asarray(pos[j], dtype=np.float32)
+            self.emission_time_sec[idx] = float(emit_t[j])
+            self.lifetime_sec[idx] = float(life[j])
+            self.amplitude[idx] = float(np.clip(float(amp[j]), 0.0, 1.0))
+            self.spectral_color_index[idx] = int(cidx[j])
+            self.active_mask[idx] = True
+            self.point_cursor = (idx + 1) % self.max_points
+    
+    def _prune(self, current_time_sec: float) -> None:
+        """Strict pruning rule + hard cap enforcement."""
+        active = self.active_mask
+        if not np.any(active):
+            return
+
+        # Expire rule: t > emit + life + fade_margin
+        expire_t = self.emission_time_sec + self.lifetime_sec + float(self.fade_margin_sec)
+        expired = active & (current_time_sec > expire_t)
+        if np.any(expired):
+            self.active_mask[expired] = False
+
+        # Hard cap: if active count exceeds max_points (shouldn't, but keep strict)
+        active_idx = np.where(self.active_mask)[0]
+        if active_idx.shape[0] <= self.max_points:
+            return
+
+        # Drop oldest by emission_time
+        emit = self.emission_time_sec[active_idx]
+        order = np.argsort(emit)
+        to_drop = active_idx[order[: active_idx.shape[0] - self.max_points]]
+        self.active_mask[to_drop] = False
+
+    def get_active(self) -> tuple[np.ndarray, Dict[str, np.ndarray]]:
+        """Return active positions + minimal per-point metadata (Lucio schema)."""
+        idx = np.where(self.active_mask)[0]
+        if idx.size == 0:
+            return np.zeros((0, 3), dtype=np.float32), {
+                "emission_time_sec": np.zeros(0, dtype=np.float32),
+                "lifetime_sec": np.zeros(0, dtype=np.float32),
+                "amplitude": np.zeros(0, dtype=np.float32),
+                "spectral_color_index": np.zeros(0, dtype=np.int16),
+            }
+
+        # Sequential ribbon wants chronological order.
+        order = np.argsort(self.emission_time_sec[idx])
+        idx = idx[order]
+
+        meta = {
+            "emission_time_sec": self.emission_time_sec[idx].copy(),
+            "lifetime_sec": self.lifetime_sec[idx].copy(),
+            "amplitude": self.amplitude[idx].copy(),
+            "spectral_color_index": self.spectral_color_index[idx].copy(),
+        }
+        return self.positions[idx].copy(), meta
     
     def _get_feature_value(self, features: Dict, key: str, 
                            index: int, default: float = 0.0) -> float:
@@ -286,9 +308,10 @@ class PointCloudGenerator:
     def clear(self):
         """Clear all points."""
         self.positions.fill(0)
-        self.colors.fill(0)
-        self.sizes.fill(0)
-        self.lifetimes.fill(0)
+        self.emission_time_sec.fill(0)
+        self.lifetime_sec.fill(0)
+        self.amplitude.fill(0)
+        self.spectral_color_index.fill(0)
         self.active_mask.fill(False)
         self.point_cursor = 0
 
